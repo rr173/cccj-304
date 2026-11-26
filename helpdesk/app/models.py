@@ -24,6 +24,11 @@ class MoveReportIn(BaseModel):
 
 class SummaryIn(BaseModel):
     note: str = Field(min_length=1)
+    # 兼容“留摘要同时声明修复就绪/确认”的调用约定；缺省不改变原摘要行为。
+    fix_ready: bool | None = None
+    confirmed: bool | None = None
+    ready: bool | None = None
+    confirm: bool | None = None
 
 
 class InvitationIn(BaseModel):

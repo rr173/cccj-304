@@ -106,6 +106,62 @@ booked（已预订） --start--> in_progress（检修中） --最后一人确认
 - 承诺**不锁定具体批次**：每次写入都重新求解，只要存在满足各单的方案就接受，不会因为早先选过别的批次而拒绝。
 - **取消或到期未开工的单不参与求解，自然不再占备料额度**；已开工/已完成单的需求也已由实际领料兑现，不再占额度。
 
+### 7. 联合事故处置：并案、按记录拆回、修复确认与统一结案
+
+同一次故障常被多个值班组分别上报。主管把相关报障组成**事故**联合处置。
+**事故不是值班组**：加入、并案、拆回都不改变各条报障的编号、分组与实际负责人。
+
+数据结构（`app/incident_service.py`）：
+
+- `incidents`：事故主表，`id INTEGER PRIMARY KEY AUTOINCREMENT`，**事故编号永不复用**；
+  被并入他起的事故行仍保留（`status` 仍为 `open`），可继续查询。
+- `incident_reports`：报障**直接**加入的事故（`report_id UNIQUE`）。直接归属不随并案/拆回改变。
+- `incident_merges`：并案记录，一条 `source_incident_id -> target_incident_id` 父子边；
+  撤销 = 把该记录标记 `undone_at`（边失效但留审计行），不删记录。
+- `report_fix_confirmations`：修复就绪确认（追加写），记录确认时的 `owner_history` 水位线。
+
+事故树规则：
+
+- 主管可用**一条或多条尚未加入事故的未结报障** `POST /incidents` 创建事故；
+  已结案或已加入事故的报障返回 `409 report_already_in_incident` / `report_not_open`。
+- 主管可把**两起当前独立（各是事故树根）、尚未结案**的事故并为一起：
+  `POST /incidents/{source}/merge`，body 给 `{"target_incident_id": T}`
+  （也兼容 top-level `POST /incidents/merge` 的 `source_incident_id/target_incident_id`
+  以及 `other_incident_id` 等大量别名字段/路径）。
+- 当前归属沿**仍生效**的父边走到根。`GET /incidents/{任一事故编号}` 给出
+  `current_incident_id/root_incident_id`、归属链 `attribution_chain`、
+  当前根范围所辖 `reports/report_ids`、`unconfirmed_report_ids/unconfirmed_items`
+  以及全部并案/撤销记录 `merges/merge_records`。被并入的编号仍可查询。
+- **按并案记录撤销任意一笔仍生效的合并**：`POST /incident-merges/{merge_id}/undo`
+  （另有 `/merges/{id}/undo`、`/incidents/{id}/split` 等别名）。只删指定边：
+  源分支及其下面仍归它的报障整体拆回，其他合并保持生效。
+  - B 并入 A（m1）、A 再并入 C（m2）：撤销 m1 → B 恢复独立，A 仍在 C 下；
+    先撤销 m2 → B 随 A 一起拆回。
+  - 已撤销的记录不能再撤（`409 merge_already_undone`）；
+    **已结事故不能再并案或拆回**（`409 incident_closed_cannot_merge/split`）。
+- 事故中的报障继续按原规则移动、写摘要、移交，但**不能单独结案**
+  （`POST /reports/{id}/close` 返回 `409 report_in_incident_cannot_close_separately`）。
+  未加入事故的报障仍照常结案。
+- **修复就绪由各报障当时的实际负责人分别确认**：
+  `POST /reports/{id}/confirm-fix`（兼容 `/confirm`、`/fix-ready`、`/ready` 等别名）。
+  确认是否有效 = 最新确认人仍是当前 `owner_id` 且确认时记录的
+  `owner_history` 水位线仍是当前最大值。**改组、并案、拆回不写 owner_history，
+  不抹掉确认；实际负责人一旦变更（哪怕又转回原人）水位线推进，旧确认失效，必须重新确认。**
+- 只有当前事故（根范围）里每条报障都有有效确认，主管才能
+  `POST /incidents/{id}/close` 提交结案说明，在**同一个 `BEGIN IMMEDIATE` 事务**内
+  给每条报障写 `closure` 记录并置 `closed`。有未确认项时
+  `409 incident_not_all_confirmed`，`details.unconfirmed_report_ids` 列出缺口，
+  不写入任何结案结果。成功响应的 `closed_report_ids/closed_reports` 列出本次结清的报障。
+- 结案就是把 `reports.status` 改成 `closed`，因此现有组视图、`/reports/mine`、
+  移交邀请的 skipped 判定，以及 `member_fault_bases` 基于未结报障的停机判断
+  （`active=false`）全部自动认这次结案。
+- 创建、并案、撤销、确认、结案都在 IMMEDIATE 事务内重新读取最新事故树/负责权/水位线，
+  并发撤并、移交、确认、结案由 SQLite 写锁串行化；统一结案多报障同生共死，不留半套结果。
+- 所有数据落 SQLite，重开连接/重启服务后归属、报障、确认与并案撤销记录仍可查询。
+- 可复跑示例：`python3 scripts/incidents_demo.py`
+  （每次重置 `runtime/incidents-demo.db`），演示误并拆回后
+  **C（含 A）确认齐全可结案、B 仍缺钱雯的确认**，以及“先撤第二笔则 B 随 A 拆回”。
+
 #### 6.3 开工领料：一次领齐、原子落账
 
 开工在原有现场许可条件之外，追加备件条件，事务内做两次最大流：
@@ -125,7 +181,9 @@ booked（已预订） --start--> in_progress（检修中） --最后一人确认
 `group_history` / `invitations` / `invitation_items` / `transfer_outcomes` /
 `maintenance_orders` / `maintenance_members` / `member_fault_bases` /
 `spare_batches` / `spare_batch_events` / `maintenance_material_lines` /
-`maintenance_material_issues`
+`maintenance_material_issues` /
+`incidents` / `incident_reports` / `incident_merges` /
+`report_fix_confirmations`
 
 关键设计：
 
@@ -164,10 +222,11 @@ python3 -m uvicorn app.main:app --reload # http://127.0.0.1:8000/docs 查看交�
 ## 测试与端到端演示
 
 ```bash
-python3 -m pytest -q               # 62 个测试，各自使用独立临时数据库
+python3 -m pytest -q               # 86 个测试，各自使用独立临时数据库
 python3 scripts/demo.py            # 原有六个场景的完整 HTTP 级演示
 python3 scripts/maintenance_demo.py
 python3 scripts/spares_demo.py     # 检修备料端到端演示（含避让领料场景）
+python3 scripts/incidents_demo.py  # 并案/按记录拆回/确认门禁/统一结案可复跑示例
 ```
 
 `scripts/demo.py` 覆盖：接入幂等与拒收、三种视角、**两个重叠邀请的真实竞争**、
@@ -219,6 +278,12 @@ python3 scripts/spares_demo.py     # 检修备料端到端演示（含避让领�
 | `GET /maintenances/{id}/materials` | 任意 | 单条清单、动态承诺方案与实际领料 |
 | `GET /material-commitments` | 任意 | 所有占额度单的全局备料承诺与可行方案/缺口 |
 | `GET /material-issues` · `GET /maintenances/{id}/issues` | 任意 | 实际领料明细（逐清单行 × 批次，重启可查） |
+| `POST /incidents`（别名 `/cases`、`/joint-incidents`） | 主管 | 用一条或多条尚未加入事故的未结报障创建事故 |
+| `GET /incidents` · `GET /incidents/{id}`（另有 `/cases/{id}` 等别名） | 任意 | 事故列表；详情含当前归属、所辖报障、未确认项、并案/撤销记录 |
+| `POST /incidents/{id}/merge` · `POST /incidents/merge` | 主管 | 两起当前独立、未结案事故并案（方向字段或路径指定 source/target） |
+| `POST /incident-merges/{merge_id}/undo` · `POST /merges/{id}/undo` · `POST /incidents/{id}/split` | 主管 | 撤销一笔仍生效的并案，只拆回源分支；其他合并保持生效 |
+| `POST /reports/{id}/confirm-fix`（别名 `/confirm`、`/fix-ready`、`/ready` 等） | 当前负责人 | 确认修复就绪；负责人变更后旧确认失效，须重新确认 |
+| `POST /incidents/{id}/close`（别名 `/cases/{id}/close` 等） | 主管 | 全部报障有效确认后提交结案说明，事务内一次结清并逐条留 closure 记录 |
 
 错误约定：`403` 权限不足、`404` 资源不存在、`409` 状态/幂等冲突、`422` 请求不合法。
 检修 `409` 响应还包含机器可读的 `code` 与 `details`，例如

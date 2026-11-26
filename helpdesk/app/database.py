@@ -222,6 +222,75 @@ CREATE INDEX IF NOT EXISTS idx_material_issues_order
     ON maintenance_material_issues(maintenance_id);
 CREATE INDEX IF NOT EXISTS idx_material_issues_batch
     ON maintenance_material_issues(batch_id);
+
+-- ---------------------------------------------------------------------------
+-- 联合事故处置：事故 ≠ 值班组。并案/拆回只改变事故树，
+-- 不改变报障编号、分组与实际负责人。
+-- ---------------------------------------------------------------------------
+
+-- 事故主表。id 使用 AUTOINCREMENT，事故编号永不复用；
+-- 被并入他起事故的事故行仍保留（status 仍为 open），可继续查询与拆回。
+CREATE TABLE IF NOT EXISTS incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT,
+    status TEXT NOT NULL CHECK (status IN ('open', 'closed')) DEFAULT 'open',
+    created_by INTEGER NOT NULL REFERENCES staff(id),
+    created_at TEXT NOT NULL,
+    close_note TEXT,
+    closed_by INTEGER REFERENCES staff(id),
+    closed_at TEXT
+);
+
+-- 报障“直接加入”的事故。直接归属不随并案/拆回改变：
+-- 并案只在 incident_merges 上增加父子边，拆回只撤销边。
+-- report_id UNIQUE：一条报障同一时刻只能直接属于一起事故
+-- （一旦加入，其事故分支只会被并案/拆回，不会被移出）。
+CREATE TABLE IF NOT EXISTS incident_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL REFERENCES incidents(id),
+    report_id INTEGER NOT NULL UNIQUE REFERENCES reports(id),
+    added_by INTEGER NOT NULL REFERENCES staff(id),
+    added_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_incident_reports_incident
+    ON incident_reports(incident_id);
+
+-- 并案记录：source_incident_id（被并入的一支）-> target_incident_id（并入哪一起）。
+-- 撤销 = 把对应记录标记 undone（边失效），不删行，因此撤销记录也可审计。
+CREATE TABLE IF NOT EXISTS incident_merges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_incident_id INTEGER NOT NULL REFERENCES incidents(id),
+    target_incident_id INTEGER NOT NULL REFERENCES incidents(id),
+    merged_by INTEGER NOT NULL REFERENCES staff(id),
+    note TEXT,
+    created_at TEXT NOT NULL,
+    undone_at TEXT,
+    undone_by INTEGER REFERENCES staff(id),
+    undo_note TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_incident_merges_source
+    ON incident_merges(source_incident_id);
+CREATE INDEX IF NOT EXISTS idx_incident_merges_target
+    ON incident_merges(target_incident_id);
+
+-- 修复就绪确认（追加写）。是否“当前有效”由两部分决定：
+--   1. 最新一条确认的 staff_id 仍是报障当前 owner_id；
+--   2. 确认时记录的 owner_history 水位线仍是当前最大值
+--      —— 实际负责人一旦变更（哪怕又转回原人），水位线推进，旧确认失效。
+-- 改组、并案、拆回都不写 owner_history，因此不会抹掉确认。
+CREATE TABLE IF NOT EXISTS report_fix_confirmations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_id INTEGER NOT NULL REFERENCES reports(id),
+    staff_id INTEGER NOT NULL REFERENCES staff(id),
+    owner_marker INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fix_confirmations_report
+    ON report_fix_confirmations(report_id, id);
 """
 
 

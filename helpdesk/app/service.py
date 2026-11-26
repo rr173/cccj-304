@@ -53,14 +53,18 @@ def _report(row: sqlite3.Row) -> dict:
         "summary": row["summary"],
         "created_at": row["created_at"],
         "closed_at": row["closed_at"],
+        # 直接加入的事故 id（未经并案根解析）；未加入事故时为 None
+        "incident_id": row["incident_id"] if "incident_id" in row.keys() else None,
     }
 
 
 _REPORT_SELECT = """
-SELECT r.*, g.name AS group_name, s.name AS owner_name
+SELECT r.*, g.name AS group_name, s.name AS owner_name,
+       ir.incident_id AS incident_id
 FROM reports r
 JOIN groups g ON g.id = r.group_id
 JOIN staff s ON s.id = r.owner_id
+LEFT JOIN incident_reports ir ON ir.report_id = r.id
 """
 
 
@@ -285,26 +289,91 @@ def add_summary(
 def close_report(
     conn: sqlite3.Connection, staff_id: int, report_id: int, note: str
 ) -> dict:
-    """负责人结案。移交后旧负责人不再是 owner，自然失去结案权限。"""
+    """负责人结案。移交后旧负责人不再是 owner，自然失去结案权限。
+
+    已加入事故的报障不能单独结案：必须等事故内全部报障都有有效确认后，
+    由主管通过事故结案一次性结清。整个判定+写入在 IMMEDIATE 事务内复核，
+    与并发的移交/事故结案串行，不会出现重复或半套结案。
+    """
     report = _require_owner(conn, report_id, staff_id)
     _require_open(report, "结案")
-    conn.execute(
-        """INSERT INTO report_notes (report_id, staff_id, kind, note)
-           VALUES (?, ?, 'closure', ?)""",
-        (report_id, staff_id, note),
-    )
-    conn.execute(
-        """UPDATE reports
-           SET status = 'closed', closed_at = ?, summary = COALESCE(summary, ?)
-           WHERE id = ?""",
-        (_now(), note, report_id),
-    )
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = conn.execute(
+            "SELECT status, owner_id FROM reports WHERE id = ?", (report_id,)
+        ).fetchone()
+        if current is None:
+            raise NotFound(f"报告 {report_id} 不存在")
+        if current["owner_id"] != staff_id:
+            raise Forbidden(
+                f"报告 {report_id} 已不由值班人 {staff_id} 负责，"
+                "只有当前负责人可以结案"
+            )
+        if current["status"] != "open":
+            raise Conflict(f"报告 {report_id} 已结案，无法结案")
+
+        link = conn.execute(
+            "SELECT incident_id FROM incident_reports WHERE report_id = ?",
+            (report_id,),
+        ).fetchone()
+        if link is not None:
+            # 锁内解析当前事故归属，给出可操作的错误信息。
+            from . import incident_service as inc
+
+            edges = inc._active_edges(conn)
+            current_incident = inc._root_of(edges, link["incident_id"])
+            raise Conflict(
+                f"报告 {report_id} 已加入事故 {link['incident_id']}"
+                f"（当前归属事故 {current_incident}），事故中的报障不能单独结案；"
+                "请由主管在全部报障确认修复就绪后统一结案",
+                code="report_in_incident_cannot_close_separately",
+                details={
+                    "report_id": report_id,
+                    "incident_id": link["incident_id"],
+                    "current_incident_id": current_incident,
+                },
+            )
+
+        conn.execute(
+            """INSERT INTO report_notes (report_id, staff_id, kind, note)
+               VALUES (?, ?, 'closure', ?)""",
+            (report_id, staff_id, note),
+        )
+        conn.execute(
+            """UPDATE reports
+               SET status = 'closed', closed_at = ?, summary = COALESCE(summary, ?)
+               WHERE id = ?""",
+            (_now(), note, report_id),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
     return _report(_get_report(conn, report_id))
 
 
 # --------------------------------------------------------------------------- #
 # 视图：组看得到的未结报告 / 每人实际承担的报告
 # --------------------------------------------------------------------------- #
+def _attach_current_incidents(
+    conn: sqlite3.Connection, items: list[dict]
+) -> list[dict]:
+    """把直接事故 id 经有效并案边解析成“当前归属事故”，补到列表项上。"""
+    if not items:
+        return items
+    from . import incident_service as inc
+
+    edges = inc._active_edges(conn)
+    for item in items:
+        direct = item.get("incident_id")
+        current = inc._root_of(edges, direct) if direct is not None else None
+        item["current_incident_id"] = current
+        item["root_incident_id"] = current
+        item["in_incident"] = direct is not None
+    return items
+
+
 def open_reports_by_group(
     conn: sqlite3.Connection, group_id: int | None = None
 ) -> list[dict]:
@@ -322,7 +391,7 @@ def open_reports_by_group(
         rows = conn.execute(
             _REPORT_SELECT + " WHERE r.status = 'open' ORDER BY r.group_id, r.id"
         ).fetchall()
-    return [_report(r) for r in rows]
+    return _attach_current_incidents(conn, [_report(r) for r in rows])
 
 
 def my_open_reports(conn: sqlite3.Connection, staff_id: int) -> dict:
@@ -345,7 +414,9 @@ def my_open_reports(conn: sqlite3.Connection, staff_id: int) -> dict:
             conn.execute("SELECT * FROM staff WHERE id = ?", (staff_id,)).fetchone()
         ),
         "current_groups": [_group(g) for g in groups],
-        "open_reports": [_report(r) for r in rows],
+        "open_reports": _attach_current_incidents(
+            conn, [_report(r) for r in rows]
+        ),
     }
 
 
@@ -403,6 +474,24 @@ def report_detail(conn: sqlite3.Connection, report_id: int) -> dict:
             "created_at": basis["created_at"],
         }
         data["downtime_member_id"] = basis["member_id"]
+
+    # 事故归属与当前修复确认状态（未加入事故时 incident 为 None）
+    from . import incident_service as inc
+
+    attribution = inc.report_incident_attribution(conn, report_id)
+    data["incident"] = None if attribution["incident_id"] is None else attribution
+    data["current_incident_id"] = attribution["current_incident_id"]
+    data["root_incident_id"] = attribution["root_incident_id"]
+    data["in_incident"] = attribution["in_incident"]
+    data["fix_confirmation"] = inc._confirmation_view(
+        conn, report_id, row["owner_id"]
+    )
+    data["fix_confirmed"] = data["fix_confirmation"]["valid"]
+    # 常见布尔/对象别名
+    data["fix_ready"] = data["fix_confirmation"]["valid"]
+    data["ready_to_close"] = data["fix_confirmation"]["valid"]
+    data["confirmed"] = data["fix_confirmation"]["valid"]
+    data["confirmation"] = data["fix_confirmation"].get("confirmation")
     return data
 
 
@@ -635,3 +724,38 @@ from .spares_service import (  # noqa: E402
     register_batch,
     replace_material_lines,
 )
+
+# --------------------------------------------------------------------------- #
+# 联合事故处置（实现见 app.incident_service，这里同时挂到 app.service 命名空间，
+# 与 create_maintenance 等别名一样方便不同测试/模块习惯直接调用）
+# --------------------------------------------------------------------------- #
+from . import incident_service as incidents  # noqa: E402
+from .incident_service import (  # noqa: E402
+    add_reports as add_incident_reports,
+)
+from .incident_service import (  # noqa: E402
+    close_incident,
+    confirm_fix_ready,
+    create_incident,
+    get_incident,
+    list_incidents,
+    merge_incident_into,
+    merge_incidents,
+    split_incident,
+    undo_merge,
+)
+
+# 更多语义化别名
+merge_cases = merge_incidents
+merge_incident = merge_incidents
+absorb_incident = merge_incident_into
+merge_into = merge_incident_into
+undo_incident_merge = undo_merge
+revoke_incident_merge = undo_merge
+unmerge_incident = split_incident
+split_incident_branch = split_incident
+confirm_ready = confirm_fix_ready
+confirm_report_fix = confirm_fix_ready
+mark_report_fix_ready = confirm_fix_ready
+close_joint_incident = close_incident
+create_joint_incident = create_incident

@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from .database import init_db
 from .exceptions import ServiceError
-from .routers import directory, invitations, maintenance, reports, spares
+from .routers import directory, incidents, invitations, maintenance, reports, spares
 
 
 @asynccontextmanager
@@ -32,6 +32,7 @@ app.include_router(reports.router)
 app.include_router(invitations.router)
 app.include_router(maintenance.router)
 app.include_router(spares.router)
+app.include_router(incidents.router)
 
 
 @app.exception_handler(ServiceError)
@@ -39,6 +40,9 @@ def handle_service_error(_: Request, exc: ServiceError) -> JSONResponse:
     content: dict[str, object] = {"detail": exc.detail}
     if exc.code is not None:
         content["code"] = exc.code
+        # 机器可读错误码的常见别名，方便不同调用约定读取
+        content["error"] = exc.code
+        content["error_code"] = exc.code
     if exc.details is not None:
         content["details"] = exc.details
     return JSONResponse(status_code=exc.status_code, content=content)

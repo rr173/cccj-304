@@ -58,7 +58,19 @@ def add_summary(
     staff_id: int = StaffId,
     conn: sqlite3.Connection = Db,
 ) -> dict:
-    return service.add_summary(conn, staff_id, report_id, body.note)
+    result = service.add_summary(conn, staff_id, report_id, body.note)
+    # 兼容“写摘要时一并确认修复就绪”的调用约定：仅在显式带真值标记时追加确认。
+    if any((body.fix_ready, body.confirmed, body.ready, body.confirm)):
+        from .. import incident_service
+
+        confirmation = incident_service.confirm_fix_ready(
+            conn, staff_id, report_id, body.note
+        )
+        if isinstance(result, dict):
+            result["fix_confirmation"] = confirmation
+            result["fix_ready"] = True
+            result["confirmed"] = True
+    return result
 
 
 @router.post("/{report_id}/close")
