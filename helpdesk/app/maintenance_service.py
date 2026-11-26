@@ -375,6 +375,22 @@ def book_maintenance(
             [(order_id, mid) for mid in member_ids],
         )
 
+        # 检修备料：预订可附备料清单。同一事务内做全局可行性校验，
+        # 无法与现有未到期未开工单同时备齐时整笔回滚，不写入任何排期。
+        material_lines = None
+        if isinstance(payload, MaintenanceBookingIn):
+            material_lines = payload.material_lines
+        elif isinstance(payload, dict):
+            material_lines = payload.get("material_lines") or payload.get("materials")
+        elif isinstance(kwargs, dict):
+            material_lines = kwargs.get("material_lines") or kwargs.get("materials")
+        if material_lines:
+            from . import spares_service
+
+            spares_service.attach_lines_to_new_booking(
+                conn, order_id, material_lines
+            )
+
     return get_maintenance(conn, order_id)
 
 
@@ -528,6 +544,14 @@ def start_maintenance(
                 details={"assessment": assessment},
             )
 
+        # 检修备料：一次领齐本单所需的实收备件，并保证领走后其余有效承诺仍能兑现。
+        # 求解/扣减/落账与开工状态翻转在同一事务内，失败整体回滚、不消耗任何料。
+        from . import spares_service
+
+        material_draw = spares_service.draw_for_start(
+            conn, staff_id, maintenance_id, now
+        )
+
         conn.execute(
             """
             UPDATE maintenance_orders
@@ -537,7 +561,10 @@ def start_maintenance(
             (_iso(now), maintenance_id),
         )
 
-    return get_maintenance(conn, maintenance_id)
+    result = get_maintenance(conn, maintenance_id)
+    if material_draw is not None:
+        result["material_draw"] = material_draw
+    return result
 
 
 def confirm_member_restored(
@@ -912,6 +939,11 @@ def get_maintenance(conn: sqlite3.Connection, maintenance_id: int) -> dict[str, 
         "start_assessment": assessment,
         "can_start": assessment["allowed"],
     }
+    # 检修备料视图（无清单的旧单/未申报备件单仍沿用原规则，has_material_list=false）
+    from . import spares_service
+
+    data["materials"] = spares_service.order_material_view(conn, maintenance_id)
+    data["has_material_list"] = data["materials"]["has_material_list"]
     return data
 
 

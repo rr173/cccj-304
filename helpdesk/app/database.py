@@ -152,6 +152,76 @@ CREATE TABLE IF NOT EXISTS member_fault_bases (
 
 CREATE INDEX IF NOT EXISTS idx_member_fault_bases_member
     ON member_fault_bases(member_id);
+
+-- ---------------------------------------------------------------------------
+-- 检修备料（备件批次 / 备料清单 / 实际领料）。纯本地数据，不接外部采购或仓库系统。
+-- ---------------------------------------------------------------------------
+
+-- 主管登记的备件批次。expected_qty = 已实收 + 未收，实收只增不改、只扣不补。
+CREATE TABLE IF NOT EXISTS spare_batches (
+    id INTEGER PRIMARY KEY,
+    part_no TEXT NOT NULL,              -- 料号
+    batch_ref TEXT NOT NULL,            -- 批次号（同一料号下唯一）
+    expected_qty INTEGER NOT NULL CHECK (expected_qty >= 0),
+    received_qty INTEGER NOT NULL DEFAULT 0 CHECK (received_qty >= 0),
+    eta TEXT,                           -- 未收部分的预计 UTC 到货时间，可调
+    expires_at TEXT NOT NULL,           -- 失效时间（UTC），登记后不改
+    created_at TEXT NOT NULL,
+    UNIQUE (part_no, batch_ref),
+    CHECK (received_qty <= expected_qty)
+);
+
+CREATE INDEX IF NOT EXISTS idx_spare_batches_part
+    ON spare_batches(part_no);
+
+-- 批次登记/实收/调整的追加事件，保证“已实收的事实不能被调整改动”可审计。
+CREATE TABLE IF NOT EXISTS spare_batch_events (
+    id INTEGER PRIMARY KEY,
+    batch_id INTEGER NOT NULL REFERENCES spare_batches(id),
+    kind TEXT NOT NULL CHECK (kind IN ('register', 'receive', 'adjust')),
+    delta_received INTEGER NOT NULL DEFAULT 0,
+    expected_qty INTEGER NOT NULL,
+    received_qty INTEGER NOT NULL,
+    eta TEXT,
+    staff_id INTEGER NOT NULL REFERENCES staff(id),
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spare_batch_events_batch
+    ON spare_batch_events(batch_id, id);
+
+-- 检修单备料清单：一行 = 需要 qty 件、可接受 accepted_part_nos 中任意料号，
+-- 同一行允许用不同合格批次凑齐。
+CREATE TABLE IF NOT EXISTS maintenance_material_lines (
+    id INTEGER PRIMARY KEY,
+    maintenance_id INTEGER NOT NULL REFERENCES maintenance_orders(id),
+    line_no INTEGER NOT NULL,
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    accepted_part_nos TEXT NOT NULL,    -- JSON 数组（料号字符串）
+    UNIQUE (maintenance_id, line_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_material_lines_order
+    ON maintenance_material_lines(maintenance_id);
+
+-- 开工一次领齐时按“清单行 × 批次”落账的实际领料明细，重启后仍可查。
+CREATE TABLE IF NOT EXISTS maintenance_material_issues (
+    id INTEGER PRIMARY KEY,
+    maintenance_id INTEGER NOT NULL REFERENCES maintenance_orders(id),
+    line_id INTEGER NOT NULL REFERENCES maintenance_material_lines(id),
+    batch_id INTEGER NOT NULL REFERENCES spare_batches(id),
+    part_no TEXT NOT NULL,
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    issued_by INTEGER NOT NULL REFERENCES staff(id),
+    issued_at TEXT NOT NULL,
+    UNIQUE (maintenance_id, line_id, batch_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_material_issues_order
+    ON maintenance_material_issues(maintenance_id);
+CREATE INDEX IF NOT EXISTS idx_material_issues_batch
+    ON maintenance_material_issues(batch_id);
 """
 
 

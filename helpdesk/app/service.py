@@ -620,3 +620,18 @@ restore_member = confirm_member_restored
 confirm_restored = confirm_member_restored
 register_fault_report = register_fault_basis
 register_fault = register_fault_basis
+
+# 检修备料（备件批次 / 备料清单 / 承诺 / 开工领料），实现见 app.spares_service
+from . import spares_service as spares  # noqa: E402
+from .spares_service import (  # noqa: E402
+    adjust_batch,
+    batch_detail,
+    commitments_overview,
+    draw_for_start,
+    list_batches,
+    list_issues,
+    order_material_view,
+    receive_batch,
+    register_batch,
+    replace_material_lines,
+)

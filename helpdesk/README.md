@@ -1,6 +1,7 @@
 # 服务台报障处理后端（FastAPI + SQLite）
 
-本地模拟系统报障的临时归类、值班责任与移交邀请。**不接外部告警源、不做自动分派、不发通知。**
+本地模拟系统报障的临时归类、值班责任与移交邀请，并支持检修许可与检修备料
+（备件批次、备料承诺与开工领料）。**不接外部告警源、采购/仓库系统、不做自动分派、不发通知。**
 
 ## 领域规则（与实现一一对应）
 
@@ -76,11 +77,55 @@ booked（已预订） --start--> in_progress（检修中） --最后一人确认
 - 窗口过期或服务重启都没有自动释放任务：未确认成员在 SQLite 中仍是 `planned`，许可仍是 `in_progress`，成员可用性视图会给出 `maintenance_in_progress` 原因及 `window_expired=true`。
 - 预订、开工、取消、确认和依据登记都使用 `BEGIN IMMEDIATE` 事务。并发重叠窗口只会有一个预订成功；并发开工在锁内重新计算同一份故障/占用/剩余冗余，不会一起获准。
 
+### 6. 检修备料：备件批次、备料承诺与开工领料
+
+备件数据全部由主管在本服务内登记，**不接外部采购或仓库系统**。旧单和未申报备件的单没有备料清单，开工仍只走第 5 节的现场许可规则。
+
+#### 6.1 备件批次（`spare_batches`）
+
+主管登记每个批次的**料号、批次号、预计数量、UTC 预计到货时间（ETA）与失效时间**，之后：
+
+- 可分多次登记**部分或全部实收**；实收只增、只扣不补，**实收不能超出未收数量**（`expected_qty - received_qty`），超出整笔 `409 spare_receive_exceeds_outstanding`。
+- 可调整**尚未收到部分**的预计数量与 ETA：预计数量不得低于已实收（`409 spare_adjust_below_received`），失效时间登记后不改；**已实收数量与已领走事实永远不会被调整改动**。每次登记/实收/调整都追加一条 `spare_batch_events` 事件。
+- 批次视图给出 `received_qty`（累计实收）、`issued_qty`（已领走）、`on_hand_qty`（实收可用余量）、`outstanding_qty`（未收）与当前承诺占用量。
+
+#### 6.2 备料清单与承诺可行性（最大流）
+
+检修预订可附备料清单（也可事后 `PUT /maintenances/{id}/materials` 整体替换，开工后锁定）。**每行**写需要的件数和一个或多个可接受料号；同一行允许用不同合格批次凑齐。
+
+批次对某行合格的条件：
+
+1. 批次料号在行的可接受料号内；
+2. **批次失效时间不早于该单窗口终点**（必须有效到窗口结束）；
+3. 行能占用的数量 = 批次实收余量 + 未收量，但**未收量只有在 ETA 不晚于该单窗口起点时才算数**；预计到货不保证实际到货。
+
+接受新清单或调整未收供货时，系统在 `BEGIN IMMEDIATE` 事务内对**所有未到期、尚未开工（booked 且窗口终点仍在未来）**的清单做一次全局可行性求解——建模为最大流（源点→清单行→合格批次→汇点，批次汇点容量 = 实收余量 + 未收量）：
+
+- 总流量必须等于总需求，否则整笔拒绝（`409 spare_commitment_infeasible` / `spare_adjust_breaks_commitments`），不写入任何排期或改动。
+- **同一件料不能许给两份需求，哪怕两个窗口不重叠**——批次汇点容量是硬上界。
+- 承诺**不锁定具体批次**：每次写入都重新求解，只要存在满足各单的方案就接受，不会因为早先选过别的批次而拒绝。
+- **取消或到期未开工的单不参与求解，自然不再占备料额度**；已开工/已完成单的需求也已由实际领料兑现，不再占额度。
+
+#### 6.3 开工领料：一次领齐、原子落账
+
+开工在原有现场许可条件之外，追加备件条件，事务内做两次最大流：
+
+1. **实收口径**（批次汇点只给实收余量容量）：本单与其余占额度单全部只能用实收件。缺口在本单 → `409 spares_not_physically_available`（只有预计到货、没有合适实收库存不能开工）；缺口在别的单 → `409 spares_cannot_cover_without_breaking_promises`（本单领走会掏空别人将来可领的实物）。
+2. **承诺口径**（本单只吃实收、其余单仍可按 ETA 用未收量）：保证领走后其余有效承诺仍能兑现。
+
+**只要存在可行领法就允许**；求解结果按“清单行 × 批次”写入 `maintenance_material_issues`（实际批次与数量）。开工状态翻转、库存扣减、领料明细在同一事务内，**拒绝整体回滚，不消耗任何料**。
+
+- 重复申请开工幂等返回，不会再次扣料；恢复确认也不退回已领用耗材。
+- 领料明细持久化，服务重启后 `GET /material-issues` 仍可查到实际领料。
+- 收货、改供货、预订与领料的并发全部由 `BEGIN IMMEDIATE` 串行化，锁内重新求解，不会超额承诺或重复领用。
+
 ## 数据模型（SQLite，`app/database.py`）
 
 `staff` / `groups` / `reports` / `report_notes` / `owner_history` /
 `group_history` / `invitations` / `invitation_items` / `transfer_outcomes` /
-`maintenance_orders` / `maintenance_members` / `member_fault_bases`
+`maintenance_orders` / `maintenance_members` / `member_fault_bases` /
+`spare_batches` / `spare_batch_events` / `maintenance_material_lines` /
+`maintenance_material_issues`
 
 关键设计：
 
@@ -91,6 +136,8 @@ booked（已预订） --start--> in_progress（检修中） --最后一人确认
 - `transfer_outcomes` 与邀请一对一，保存 `accepted/skipped/rejected` 三份编号清单。
 - `maintenance_orders` 保存 UTC 半开窗口和 `booked/in_progress/completed/cancelled` 状态；`maintenance_members` 逐人保存 `planned/confirmed`，因此窗口结束或进程重启都不会绕过人工确认。
 - `member_fault_bases.report_id` 唯一，落实“一份报障只能指向一个成员”；是否故障离线实时 join `reports.status='open'` 推导，所以结案/改组/交接不需要改挂接关系。
+- `spare_batches` 以 `(part_no, batch_ref)` 唯一，`received_qty <= expected_qty` 由库内 CHECK 兜底；`spare_batch_events` 追加登记/实收/调整事件，已实收事实不可被调整改写。
+- `maintenance_material_lines` 保存每行需求件数与可接受料号（JSON 数组）；`maintenance_material_issues` 按 `(检修单, 清单行, 批次)` 唯一记录开工时的实际领料，重启不丢。承诺方案不落库、不硬锁批次，每次写入在事务内用最大流重新求解。
 
 ## 目录与身份
 
@@ -117,9 +164,10 @@ python3 -m uvicorn app.main:app --reload # http://127.0.0.1:8000/docs 查看交�
 ## 测试与端到端演示
 
 ```bash
-python3 -m pytest -q               # 38 个测试，各自使用独立临时数据库
+python3 -m pytest -q               # 62 个测试，各自使用独立临时数据库
 python3 scripts/demo.py            # 原有六个场景的完整 HTTP 级演示
 python3 scripts/maintenance_demo.py
+python3 scripts/spares_demo.py     # 检修备料端到端演示（含避让领料场景）
 ```
 
 `scripts/demo.py` 覆盖：接入幂等与拒收、三种视角、**两个重叠邀请的真实竞争**、
@@ -130,6 +178,12 @@ python3 scripts/maintenance_demo.py
 展示：**预订成功但因另一成员存在未结故障、现场冗余不足而整笔拒绝开工**；
 报障结案后重新开工并逐个确认；以及短窗口过期后未确认成员仍被占用、
 新排期无法取得该成员、人工确认后才放行。
+
+`scripts/spares_demo.py` 每次重置 `runtime/spares-demo.db`，可重复运行，展示：
+批次登记/分批实收/超限拒收/调整不改实收；两单备料承诺的全局可行方案；
+**一单开工领料时主动避开另一单离不开的批次（即使本单也能用那批料）**；
+只有预计到货不能开工且拒绝不扣料；重复开工不重复扣料、恢复确认不退耗材；
+重启后实际领料明细仍可查。
 
 ## HTTP 接口一览
 
@@ -157,8 +211,21 @@ python3 scripts/maintenance_demo.py
 | `POST /maintenances/{id}/members/{member_id}/confirm` | 主管 | 逐个确认成员完成检修/恢复；最后一人确认后整笔完成 |
 | `POST /fault-bases` · `POST /reports/{id}/fault-basis` | 主管 | 把未结报障登记为某成员的停机依据 |
 | `GET /fault-bases` | 任意 | 依据及关联报障是否仍未结/生效 |
+| `POST /spare-batches` | 主管 | 登记备件批次（料号、批次号、预计数量、ETA、失效时间） |
+| `POST /spare-batches/{id}/receive` | 主管 | 登记部分/全部实收；超出未收数量则 409 |
+| `POST /spare-batches/{id}/adjust` | 主管 | 调整未收部分的预计数量与 ETA；破坏既有承诺则整笔回滚 |
+| `GET /spare-batches` · `GET /spare-batches/{id}` | 任意 | 各批次未收/实收可用数量、承诺占用、事件与领料记录 |
+| `PUT /maintenances/{id}/materials` | 主管 | 整体替换未开工单的备料清单（全局可行性校验） |
+| `GET /maintenances/{id}/materials` | 任意 | 单条清单、动态承诺方案与实际领料 |
+| `GET /material-commitments` | 任意 | 所有占额度单的全局备料承诺与可行方案/缺口 |
+| `GET /material-issues` · `GET /maintenances/{id}/issues` | 任意 | 实际领料明细（逐清单行 × 批次，重启可查） |
 
 错误约定：`403` 权限不足、`404` 资源不存在、`409` 状态/幂等冲突、`422` 请求不合法。
 检修 `409` 响应还包含机器可读的 `code` 与 `details`，例如
 `member_double_booked`、`booking_redundancy_violation`、
 `members_occupied_by_other_maintenance`、`insufficient_online_redundancy`。
+备料相关 `code`：`spare_batch_already_registered`、
+`spare_receive_exceeds_outstanding`、`spare_adjust_below_received`、
+`spare_adjust_breaks_commitments`、`spare_commitment_infeasible`、
+`material_list_locked_after_start`、`spares_not_physically_available`、
+`spares_cannot_cover_without_breaking_promises`。

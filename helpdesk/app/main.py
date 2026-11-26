@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from .database import init_db
 from .exceptions import ServiceError
-from .routers import directory, invitations, maintenance, reports
+from .routers import directory, invitations, maintenance, reports, spares
 
 
 @asynccontextmanager
@@ -31,6 +31,7 @@ app.include_router(directory.router)
 app.include_router(reports.router)
 app.include_router(invitations.router)
 app.include_router(maintenance.router)
+app.include_router(spares.router)
 
 
 @app.exception_handler(ServiceError)
