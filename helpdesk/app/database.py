@@ -104,6 +104,54 @@ CREATE TABLE IF NOT EXISTS transfer_outcomes (
     note TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- 检修排期/许可。booked 仅预订成功；in_progress 才是现场获准开工。
+CREATE TABLE IF NOT EXISTS maintenance_orders (
+    id INTEGER PRIMARY KEY,
+    supervisor_id INTEGER NOT NULL REFERENCES staff(id),
+    starts_at TEXT NOT NULL,      -- UTC ISO-8601，起点计入
+    ends_at TEXT NOT NULL,        -- UTC ISO-8601，终点不计
+    status TEXT NOT NULL
+        CHECK (status IN ('booked', 'in_progress', 'completed', 'cancelled'))
+        DEFAULT 'booked',
+    note TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
+    cancelled_at TEXT,
+    cancel_reason TEXT
+);
+
+-- 排期成员及逐个恢复确认。status='planned' 且主单 in_progress 时表示仍占用。
+CREATE TABLE IF NOT EXISTS maintenance_members (
+    id INTEGER PRIMARY KEY,
+    maintenance_id INTEGER NOT NULL REFERENCES maintenance_orders(id),
+    member_id INTEGER NOT NULL,   -- 对应 app.catalog 固定目录成员
+    status TEXT NOT NULL CHECK (status IN ('planned', 'confirmed')) DEFAULT 'planned',
+    confirmed_by INTEGER REFERENCES staff(id),
+    confirmed_at TEXT,
+    confirm_note TEXT,
+    UNIQUE (maintenance_id, member_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_maintenance_members_member
+    ON maintenance_members(member_id, status);
+CREATE INDEX IF NOT EXISTS idx_maintenance_orders_status_window
+    ON maintenance_orders(status, starts_at, ends_at);
+
+-- 报障作为成员停机依据。一份报障只能指向一个成员（report_id UNIQUE）。
+-- 是否仍生效由 reports.status='open' 实时推导，因此结案/改组/交接都不需要删行。
+CREATE TABLE IF NOT EXISTS member_fault_bases (
+    id INTEGER PRIMARY KEY,
+    report_id INTEGER NOT NULL UNIQUE REFERENCES reports(id),
+    member_id INTEGER NOT NULL,
+    registered_by INTEGER NOT NULL REFERENCES staff(id),
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_fault_bases_member
+    ON member_fault_bases(member_id);
 """
 
 

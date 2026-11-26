@@ -388,6 +388,21 @@ def report_detail(conn: sqlite3.Connection, report_id: int) -> dict:
         }
         for h in owners
     ]
+    basis = conn.execute(
+        "SELECT id, member_id, created_at FROM member_fault_bases WHERE report_id = ?",
+        (report_id,),
+    ).fetchone()
+    if basis is None:
+        data["downtime_basis"] = None
+        data["downtime_member_id"] = None
+    else:
+        data["downtime_basis"] = {
+            "id": basis["id"],
+            "member_id": basis["member_id"],
+            "active": row["status"] == "open",
+            "created_at": basis["created_at"],
+        }
+        data["downtime_member_id"] = basis["member_id"]
     return data
 
 
@@ -577,3 +592,31 @@ def respond_invitation(
         conn.execute("ROLLBACK")
         raise
     return _invitation(conn, inv_id)
+
+# --------------------------------------------------------------------------- #
+# 检修许可能力（实现拆分在 maintenance_service，这里保留 app.service 入口）
+# --------------------------------------------------------------------------- #
+from . import maintenance_service as maintenance  # noqa: E402
+from .maintenance_service import (  # noqa: E402
+    book_maintenance,
+    cancel_maintenance,
+    confirm_member_restored,
+    get_maintenance,
+    list_maintenances,
+    member_availability,
+    register_fault_basis,
+    service_pools_with_status,
+    start_maintenance,
+)
+
+# 常见命名别名
+create_maintenance = book_maintenance
+create_booking = book_maintenance
+create_maintenance_order = book_maintenance
+schedule_maintenance = book_maintenance
+cancel_booking = cancel_maintenance
+confirm_member = confirm_member_restored
+restore_member = confirm_member_restored
+confirm_restored = confirm_member_restored
+register_fault_report = register_fault_basis
+register_fault = register_fault_basis

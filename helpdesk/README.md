@@ -40,10 +40,47 @@
   - 受邀人显式拒绝 → 未结案条目全部进 `rejected_ids`。
 - 一份邀请**只有一次确定结果**：之后同一受邀人（或任何人）再调用，返回同一份 outcome。
 
+### 5. 检修许可：预订成功 ≠ 现场获准开工
+
+服务池目录是 `app/catalog.py` 中的固定配置，不连接真实设备或外部监控。每个成员只属于一个池：
+
+| 池 id / code | 成员 id / code | 最低在线 |
+| --- | --- | ---: |
+| `1` / `edge`（边缘接入池） | `1..3` / `edge-1..edge-3` | 2 |
+| `2` / `application`（应用服务池） | `4..7` / `app-1..app-4` | 2 |
+| `3` / `data`（数据服务池） | `8..12` / `data-1..data-5` | 3 |
+
+路径或请求中的成员既可以传整数 id，也可以传 `edge-1` 这类 code。
+
+许可状态机：
+
+```text
+booked（已预订） --start--> in_progress（检修中） --最后一人确认--> completed
+       |
+       +--cancel--> cancelled（仅未开工可取消）
+```
+
+规则：
+
+- 主管用 `POST /maintenances` 为一批成员预订同一个 UTC 窗口；区间为 `[starts_at, ends_at)`，起点计入、终点不计。请求也兼容 `start_at/end_at/start_time/end_time`、`members` 等近义字段，以及 `/bookings` 路径别名。
+- 同一成员不能有时间重叠的有效排期（`booked` / `in_progress`）；端点相接（一个窗口的 `end` 等于下一个窗口的 `start`）不算重叠。
+- 预订时扫描所有有效窗口：任一时刻把窗口内成员停用后，每个受影响池都必须满足最低在线数；否则整笔拒绝，不写入任何排期。
+- 未开工（`booked`）排期可以取消；开工后不能取消。
+- 主管可把一份**未结报障**登记为某成员的停机依据：`POST /fault-bases` 或 `POST /reports/{report_id}/fault-basis`。一份报障只能指向一个成员；同一成员可有多份依据。只要还有一份关联报障未结，该成员就因 `fault_offline` 不可用。结案、移动分组、移交负责人都不会删除依据；结案只让该依据变为 `active=false`。
+- 在预约窗口内 `POST /maintenances/{id}/start` 时，整批成员必须都能取得。系统把以下成员取并集（同一成员只扣一次）：
+  1. 未结报障导致的故障离线成员；
+  2. 其他 `in_progress` 许可中尚未确认恢复、仍在占用的成员；
+  3. 本次拟停用的目标成员。  
+  若任一目标成员所在池在线数低于最低值，或目标成员被其他检修硬占用，整笔不开工，排期仍保持 `booked`。
+- 开工后逐个调用 `POST /maintenances/{id}/members/{member_id}/confirm`（或 `POST /maintenances/{id}/confirm` 并在 body 给 `member_id`）。确认后该许可不再占用此成员；最后一个成员确认后整笔变为 `completed`。
+- 窗口过期或服务重启都没有自动释放任务：未确认成员在 SQLite 中仍是 `planned`，许可仍是 `in_progress`，成员可用性视图会给出 `maintenance_in_progress` 原因及 `window_expired=true`。
+- 预订、开工、取消、确认和依据登记都使用 `BEGIN IMMEDIATE` 事务。并发重叠窗口只会有一个预订成功；并发开工在锁内重新计算同一份故障/占用/剩余冗余，不会一起获准。
+
 ## 数据模型（SQLite，`app/database.py`）
 
 `staff` / `groups` / `reports` / `report_notes` / `owner_history` /
-`group_history` / `invitations` / `invitation_items` / `transfer_outcomes`
+`group_history` / `invitations` / `invitation_items` / `transfer_outcomes` /
+`maintenance_orders` / `maintenance_members` / `member_fault_bases`
 
 关键设计：
 
@@ -52,6 +89,8 @@
   接受时检查 `owner_history` 是否出现过更新的记录——用自增 id 而非时间戳比较，
   同一秒内发生的移交也能正确判定“曾交给别人”。
 - `transfer_outcomes` 与邀请一对一，保存 `accepted/skipped/rejected` 三份编号清单。
+- `maintenance_orders` 保存 UTC 半开窗口和 `booked/in_progress/completed/cancelled` 状态；`maintenance_members` 逐人保存 `planned/confirmed`，因此窗口结束或进程重启都不会绕过人工确认。
+- `member_fault_bases.report_id` 唯一，落实“一份报障只能指向一个成员”；是否故障离线实时 join `reports.status='open'` 推导，所以结案/改组/交接不需要改挂接关系。
 
 ## 目录与身份
 
@@ -78,13 +117,19 @@ python3 -m uvicorn app.main:app --reload # http://127.0.0.1:8000/docs 查看交�
 ## 测试与端到端演示
 
 ```bash
-python3 -m pytest -q          # 24 个测试，各自使用独立临时数据库
-python3 scripts/demo.py       # 六个场景的完整 HTTP 级演示，输出每一步的真实响应
+python3 -m pytest -q               # 38 个测试，各自使用独立临时数据库
+python3 scripts/demo.py            # 原有六个场景的完整 HTTP 级演示
+python3 scripts/maintenance_demo.py
 ```
 
 `scripts/demo.py` 覆盖：接入幂等与拒收、三种视角、**两个重叠邀请的真实竞争**、
 摘要冻结/新报告留原主/跳过/空交接、交还原负责人仍整体拒绝、
 旧权限失效与**跨组移动后实际负责人不变**。
+
+`scripts/maintenance_demo.py` 每次重置 `runtime/maintenance-demo.db`，可重复运行，
+展示：**预订成功但因另一成员存在未结故障、现场冗余不足而整笔拒绝开工**；
+报障结案后重新开工并逐个确认；以及短窗口过期后未确认成员仍被占用、
+新排期无法取得该成员、人工确认后才放行。
 
 ## HTTP 接口一览
 
@@ -103,5 +148,17 @@ python3 scripts/demo.py       # 六个场景的完整 HTTP 级演示，输出每
 | `GET /invitations/sent` · `GET /invitations/received` | 值班人 | 我发出/收到的邀请 |
 | `GET /invitations/{id}` | 当事双方 | 邀请详情（含快照与最终 outcome） |
 | `POST /invitations/{id}/respond` | 受邀人 | `{"accept": true|false}`；结果一次性、重试幂等 |
+| `GET /directory/service-pools` · `GET /service-pools` | 任意 | 固定服务池目录、当前在线数/最低在线数和成员不可用原因 |
+| `GET /members/{member_id}/availability` | 任意 | 单个成员是否可用，以及故障/检修占用原因 |
+| `POST /maintenances`（别名 `/bookings`） | 主管 | 为一批成员预订同一 UTC 半开窗口；校验重叠与全时段冗余 |
+| `GET /maintenances` · `GET /maintenances/{id}` | 任意 | 排期状态、确认进度、窗口是否有效、开工预检/阻塞原因 |
+| `POST /maintenances/{id}/cancel` | 主管 | 取消尚未开工的排期 |
+| `POST /maintenances/{id}/start` | 主管 | 在预订窗口内整批取得成员并按合并后的冗余判定是否开工 |
+| `POST /maintenances/{id}/members/{member_id}/confirm` | 主管 | 逐个确认成员完成检修/恢复；最后一人确认后整笔完成 |
+| `POST /fault-bases` · `POST /reports/{id}/fault-basis` | 主管 | 把未结报障登记为某成员的停机依据 |
+| `GET /fault-bases` | 任意 | 依据及关联报障是否仍未结/生效 |
 
 错误约定：`403` 权限不足、`404` 资源不存在、`409` 状态/幂等冲突、`422` 请求不合法。
+检修 `409` 响应还包含机器可读的 `code` 与 `details`，例如
+`member_double_booked`、`booking_redundancy_violation`、
+`members_occupied_by_other_maintenance`、`insufficient_online_redundancy`。
